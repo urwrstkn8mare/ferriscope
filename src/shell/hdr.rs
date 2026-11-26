@@ -1,6 +1,10 @@
 //! The colour of what the compositor presents.
 
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::{
+	backend::renderer::utils::RendererSurfaceStateUserData,
+	reexports::wayland_server::protocol::wl_surface::WlSurface,
+	wayland::compositor::{TraversalAction, with_surface_tree_downward},
+};
 
 use crate::{
 	hdr::{ContentColour, ContentKind},
@@ -17,6 +21,35 @@ pub(in crate::shell) fn surface_content_colour(surface: &WlSurface) -> ContentCo
 	ContentColour::resolve(swapchain::swapchain_feedback(surface).as_ref())
 }
 
+/// The colour of a window's content: the topmost surface of its tree (the
+/// root and its subsurfaces) that holds a buffer and declares HDR, else SDR.
+///
+/// Wine's Wayland driver presents a Vulkan swapchain on a subsurface of the
+/// toplevel, so a native Wayland Proton game declares its colour there, not
+/// on the root.
+pub(in crate::shell) fn surface_tree_content_colour(root: &WlSurface) -> ContentColour {
+	let mut colour = ContentColour::default();
+	with_surface_tree_downward(
+		root,
+		(),
+		|_, _, _| TraversalAction::DoChildren(()),
+		|_, states, _| {
+			if colour.kind.is_hdr() {
+				return;
+			}
+			let has_buffer = states
+				.data_map
+				.get::<RendererSurfaceStateUserData>()
+				.is_some_and(|data| data.lock().unwrap().buffer().is_some());
+			if has_buffer {
+				colour = ContentColour::resolve(swapchain::swapchain_feedback_of(states).as_ref());
+			}
+		},
+		|_, _, _| true,
+	);
+	colour
+}
+
 impl FerriscopeState {
 	/// The colour of the base layer: the focused fullscreen window's content
 	/// (gamescope's `HeldCommits[HELD_COMMIT_BASE]`, `steamcompmgr.cpp:10393`).
@@ -25,7 +58,7 @@ impl FerriscopeState {
 		self.focus
 			.fullscreen()
 			.and_then(|window| self.window_content_surface(window))
-			.map(|surface| surface_content_colour(&surface))
+			.map(|surface| surface_tree_content_colour(&surface))
 			.unwrap_or_default()
 	}
 
@@ -91,7 +124,7 @@ impl FerriscopeState {
 		if !tracing::enabled!(tracing::Level::DEBUG) {
 			return;
 		}
-		let colour = surface_content_colour(root);
+		let colour = surface_tree_content_colour(root);
 		if colour.kind.is_hdr() {
 			tracing::debug!(surface = ?root, colour = ?colour.frame_metadata(), "surface declares HDR content");
 		}

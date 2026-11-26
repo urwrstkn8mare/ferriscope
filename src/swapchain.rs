@@ -23,7 +23,10 @@ use std::sync::Mutex;
 
 use smithay::{
 	reexports::wayland_server::protocol::wl_surface::WlSurface,
-	wayland::{Dispatch2, GlobalDispatch2, compositor::with_states},
+	wayland::{
+		Dispatch2, GlobalDispatch2,
+		compositor::{SurfaceData, with_states},
+	},
 };
 use wayland_server::{
 	Client, DataInit, DisplayHandle, New, Resource,
@@ -228,7 +231,16 @@ fn with_swapchain_surface<T>(surface: &WlSurface, f: impl FnOnce(&mut SwapchainS
 
 /// The swapchain feedback the layer last reported for `surface`.
 pub fn swapchain_feedback(surface: &WlSurface) -> Option<SwapchainFeedback> {
-	with_swapchain_surface(surface, |wsi| wsi.feedback.clone())
+	with_states(surface, swapchain_feedback_of)
+}
+
+/// [`swapchain_feedback`] from a surface's state, for a caller that already
+/// holds it (a surface-tree traversal, where `with_states` would deadlock).
+pub fn swapchain_feedback_of(states: &SurfaceData) -> Option<SwapchainFeedback> {
+	states
+		.data_map
+		.get::<SurfaceSwapchainCell>()
+		.and_then(|cell| cell.lock().unwrap().feedback.clone())
 }
 
 /// The present mode the layer set for `surface`'s next commit, without taking

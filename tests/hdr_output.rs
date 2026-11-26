@@ -46,7 +46,10 @@ use smithay::{
 use wayland_client::{
 	Connection, Dispatch, QueueHandle, delegate_noop,
 	globals::{GlobalList, GlobalListContents, registry_queue_init},
-	protocol::{wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface},
+	protocol::{
+		wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
+		wl_subsurface, wl_surface,
+	},
 };
 use wayland_protocols::{
 	wp::linux_dmabuf::zv1::client::{zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1},
@@ -308,6 +311,9 @@ struct Client {
 	keep: Vec<(wl_shm_pool::WlShmPool, wl_buffer::WlBuffer)>,
 	dmabufs: Vec<wl_buffer::WlBuffer>,
 	cursor_surfaces: Vec<wl_surface::WlSurface>,
+	/// Subsurfaces and their swapchains, kept alive for the test.
+	subsurfaces: Vec<(wl_surface::WlSurface, wl_subsurface::WlSubsurface)>,
+	sub_swapchains: Vec<gamescope_swapchain::GamescopeSwapchain>,
 }
 
 #[derive(Default)]
@@ -342,6 +348,8 @@ impl Client {
 			keep: Vec::new(),
 			dmabufs: Vec::new(),
 			cursor_surfaces: Vec::new(),
+			subsurfaces: Vec::new(),
+			sub_swapchains: Vec::new(),
 		}
 	}
 
@@ -355,29 +363,44 @@ impl Client {
 
 	/// Declare `declare` for the surface; takes effect with the next commit.
 	fn declare(&mut self, declare: Declare) {
+		// No swapchain yet: nothing to declare.
+		if declare == Declare::Nothing && self.swapchain.is_none() {
+			return;
+		}
+		let factory = self.swapchain_factory();
 		let qh = self.qh();
-		let (vk_format, vk_colorspace) = match declare {
-			// No swapchain yet: nothing to declare.
-			Declare::Nothing if self.swapchain.is_none() => return,
-			// `VK_FORMAT_B8G8R8A8_UNORM`.
-			Declare::Nothing => (44, VK_SRGB),
-			// `VK_FORMAT_A2B10G10R10_UNORM_PACK32`.
-			Declare::SwapchainPq => (64, VK_HDR10),
-			// `VK_FORMAT_R16G16B16A16_SFLOAT`.
-			Declare::SwapchainScRgb => (97, VK_SCRGB),
-		};
-		let factory: gamescope_swapchain_factory_v2::GamescopeSwapchainFactoryV2 = self
-			.globals
-			.bind(&qh, 1..=1, ())
-			.expect("gamescope_swapchain_factory_v2");
 		let swapchain = self
 			.swapchain
 			.get_or_insert_with(|| factory.create_swapchain(&self.surface, &qh, ()))
 			.clone();
-		swapchain.swapchain_feedback(3, vk_format, vk_colorspace, 1, 1, 1, "test-engine".to_string());
-		if declare == Declare::SwapchainPq {
-			swapchain.set_hdr_metadata(34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, 1000, 50, 700, 250);
-		}
+		send_declaration(&swapchain, declare);
+	}
+
+	/// A desynchronized subsurface at the toplevel's origin with a swapchain
+	/// declaring `declare`, as Wine's Wayland driver presents a Vulkan
+	/// swapchain: the toplevel keeps its own buffer and the swapchain's
+	/// `wl_surface` is a child of it.
+	fn swapchain_subsurface(&mut self, declare: Declare) -> wl_surface::WlSurface {
+		let qh = self.qh();
+		let subcompositor: wl_subcompositor::WlSubcompositor =
+			self.globals.bind(&qh, 1..=1, ()).expect("wl_subcompositor");
+		let surface = self.compositor_global().create_surface(&qh, ());
+		let subsurface = subcompositor.get_subsurface(&surface, &self.surface, &qh, ());
+		subsurface.set_position(0, 0);
+		subsurface.set_desync();
+		let swapchain = self.swapchain_factory().create_swapchain(&surface, &qh, ());
+		send_declaration(&swapchain, declare);
+		// The position is applied with the parent's next commit.
+		self.surface.commit();
+		self.subsurfaces.push((surface.clone(), subsurface));
+		self.sub_swapchains.push(swapchain);
+		surface
+	}
+
+	fn swapchain_factory(&self) -> gamescope_swapchain_factory_v2::GamescopeSwapchainFactoryV2 {
+		self.globals
+			.bind(&self.qh(), 1..=1, ())
+			.expect("gamescope_swapchain_factory_v2")
 	}
 
 	/// Attach a uniform `width` x `height` buffer of `format` filled with
@@ -387,6 +410,19 @@ impl Client {
 	/// renderer caches one texture per surface and reuses it for any buffer of
 	/// the same size, whatever its format.
 	fn present(&mut self, format: wl_shm::Format, pixel: &[u8], width: u32, height: u32) {
+		let surface = self.surface.clone();
+		self.present_on(&surface, format, pixel, width, height);
+	}
+
+	/// [`Self::present`] on `surface`, the toplevel or one of its subsurfaces.
+	fn present_on(
+		&mut self,
+		surface: &wl_surface::WlSurface,
+		format: wl_shm::Format,
+		pixel: &[u8],
+		width: u32,
+		height: u32,
+	) {
 		let qh = self.qh();
 		let stride = width as usize * pixel.len();
 		let size = stride * height as usize;
@@ -394,9 +430,9 @@ impl Client {
 		fill(&fd, size, pixel);
 		let pool = self.shm().create_pool(fd.as_fd(), size as i32, &qh, ());
 		let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, &qh, ());
-		self.surface.attach(Some(&buffer), 0, 0);
-		self.surface.damage_buffer(0, 0, width as i32, height as i32);
-		self.surface.commit();
+		surface.attach(Some(&buffer), 0, 0);
+		surface.damage_buffer(0, 0, width as i32, height as i32);
+		surface.commit();
 		self.keep.push((pool, buffer));
 		self.roundtrip();
 	}
@@ -473,6 +509,22 @@ impl Client {
 
 	fn shm(&self) -> wl_shm::WlShm {
 		self.globals.bind(&self.qh(), 1..=1, ()).expect("wl_shm")
+	}
+}
+
+/// Send `declare`'s swapchain feedback (and metadata) on `swapchain`.
+fn send_declaration(swapchain: &gamescope_swapchain::GamescopeSwapchain, declare: Declare) {
+	let (vk_format, vk_colorspace) = match declare {
+		// `VK_FORMAT_B8G8R8A8_UNORM`.
+		Declare::Nothing => (44, VK_SRGB),
+		// `VK_FORMAT_A2B10G10R10_UNORM_PACK32`.
+		Declare::SwapchainPq => (64, VK_HDR10),
+		// `VK_FORMAT_R16G16B16A16_SFLOAT`.
+		Declare::SwapchainScRgb => (97, VK_SCRGB),
+	};
+	swapchain.swapchain_feedback(3, vk_format, vk_colorspace, 1, 1, 1, "test-engine".to_string());
+	if declare == Declare::SwapchainPq {
+		swapchain.set_hdr_metadata(34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, 1000, 50, 700, 250);
 	}
 }
 
@@ -589,6 +641,8 @@ delegate_noop!(State: ignore wl_buffer::WlBuffer);
 delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore gamescope_swapchain_factory_v2::GamescopeSwapchainFactoryV2);
 delegate_noop!(State: ignore gamescope_swapchain::GamescopeSwapchain);
+delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
 
 /// A `fourcc` buffer of the output's size, cleared to `colour` by
 /// `renderer`, in a tiled layout the renderer can render to.
@@ -784,6 +838,35 @@ fn an_hdr_game_dmabuf_is_passed_through_with_its_metadata() {
 	assert_eq!(colour.mastering.expect("mastering metadata").max_luminance, 1000.0);
 	let light = colour.content_light.expect("content light level");
 	assert_eq!((light.max_cll, light.max_fall), (700, 250));
+}
+
+#[test]
+#[ignore = "requires GPU"]
+fn hdr10_on_a_subsurface_of_the_toplevel_switches_the_pool_to_10_bit_pq() {
+	let session = Session::start(true);
+	let mut reader = Reader::new();
+	let mut client = session.client();
+
+	// The toplevel holds an SDR buffer, as Wine's window surface does.
+	client.present(wl_shm::Format::Argb8888, &SDR_PIXEL, WIDTH, HEIGHT);
+	let (colour, frame) = session.frame_where(|dmabuf| dmabuf.dmabuf.format().code == Fourcc::Abgr8888);
+	assert!(is_sdr(&colour), "SDR content is described as {colour:?}");
+	drop(frame);
+
+	// The game's swapchain presents HDR10 on a subsurface covering it.
+	let game = client.swapchain_subsurface(Declare::SwapchainPq);
+	let word = abgr2101010(512, 256, 768, 3);
+	client.present_on(&game, wl_shm::Format::Abgr2101010, &word.to_le_bytes(), WIDTH, HEIGHT);
+	let (colour, frame) = session.frame_where(|dmabuf| dmabuf.dmabuf.format().code == Fourcc::Abgr2101010);
+	assert_eq!(colour.transfer, TransferFunction::Pq);
+	assert_eq!(colour.primaries, ColourPrimaries::Bt2020);
+	let light = colour.content_light.expect("content light level");
+	assert_eq!((light.max_cll, light.max_fall), (700, 250));
+	let centre = pixel(&reader.read(&frame), WIDTH as usize / 2, HEIGHT as usize / 2);
+	assert!(
+		close(centre, unorm10(512, 256, 768), 0.001),
+		"centre pixel is {centre:?}"
+	);
 }
 
 #[test]

@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Output HDR for a native Wayland Proton game (`PROTON_ENABLE_WAYLAND=1`). Wine presents its Vulkan swapchain on a subsurface of the toplevel, and only the toplevel was checked for an HDR swapchain, so the frames stayed SDR. The base layer's colour now comes from the topmost surface of the window that has a buffer and declares HDR.
+
 ## [v0.2.2] - 2026-11-21
 
 ### Fixed
